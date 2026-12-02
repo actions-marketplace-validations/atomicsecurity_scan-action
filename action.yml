@@ -10,7 +10,7 @@ inputs:
     description: "Atomic API key (ask_live_...). Store it as a repository or organization secret."
     required: true
   apk-path:
-    description: "Path to the APK to scan (e.g. app/build/outputs/apk/release/app-release.apk)."
+    description: "Path to the APK or App Bundle to scan (e.g. app/build/outputs/apk/release/app-release.apk or app/build/outputs/bundle/release/app-release.aab)."
     required: true
   fail-on:
     description: "Lowest severity that fails the build: info | low | medium | high | critical."
