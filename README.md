@@ -27,6 +27,26 @@ bundle (`.apks`, `.xapk`). The scan reads every module of the bundle and lists a
 read. A bundle's own signature is your upload key's, while Google Play signs the APKs your users
 install, so the report names the upload key instead of rating APK signing.
 
+### The R8 mapping file
+
+A release build made with R8 (`minifyEnabled true`) renames most classes, library code included.
+Pass the `mapping.txt` R8 wrote for the same build and the scan uses it: findings show the real
+class names, and library code R8 renamed is treated as library code instead of the app's own.
+
+```yaml
+- uses: atomicsecurity/scan-action@v1
+  with:
+    api-key: ${{ secrets.ATOMIC_API_KEY }}
+    apk-path: app/build/outputs/apk/release/app-release.apk
+    mapping-path: app/build/outputs/mapping/release/mapping.txt
+```
+
+The log says whether the scan used it. It is used only when it belongs to this exact build (R8
+writes the map's id into every DEX file), so a mapping file from another build is reported and
+left out, and the step still passes or fails on the findings. An App Bundle carries its own map,
+so `mapping-path` is not needed there. Pass it on every build or on none: code-scanning alerts
+are keyed on the real names when a map was used and on the renamed ones when not.
+
 ### Inputs
 
 | Input          | Required | Default                          | Description                                                 |
@@ -36,6 +56,7 @@ install, so the report names the upload key instead of rating APK signing.
 | `fail-on`      | no       | `critical`                       | Lowest severity that fails the build.                       |
 | `wait-timeout` | no       | `1800`                           | Seconds to wait for a free slot and for the scan to finish. |
 | `sarif-output` | no       |                                  | If set, write SARIF to this path.                           |
+| `mapping-path` | no       |                                  | The build's R8 `mapping.txt`, to send with the APK.         |
 | `api-url`      | no       | `https://atomicsecurity.app/api` | Leave the default unless you were given another one.        |
 
 ### Outputs
@@ -94,12 +115,13 @@ ATOMIC_SARIF_OUTPUT=atomic.sarif \
 python3 atomic_scan.py
 ```
 
-`ATOMIC_WAIT_TIMEOUT` (seconds, default 1800) and `ATOMIC_API_URL` are optional.
+`ATOMIC_WAIT_TIMEOUT` (seconds, default 1800), `ATOMIC_API_URL` and `ATOMIC_MAPPING_PATH` (the
+build's R8 `mapping.txt`) are optional.
 
 ## Behaviour
 
-The script creates a scan, uploads the file straight to storage (it does not pass through the
-API), starts the scan and follows it to the end. Then it counts the vulnerabilities that are
+The script creates a scan, uploads the file (and the mapping file, when given) straight to
+storage (neither passes through the API), starts the scan and follows it to the end. Then it counts the vulnerabilities that are
 not marked as false positives. Observations (app inventory, posture notes) never block a
 build.
 

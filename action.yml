@@ -24,6 +24,10 @@ inputs:
     description: "Optional path to write SARIF results to (feed into github/codeql-action/upload-sarif)."
     required: false
     default: ""
+  mapping-path:
+    description: "Optional path to the R8 mapping file of the same build (e.g. app/build/outputs/mapping/release/mapping.txt). With it, findings show real class names and library code R8 renamed is not counted as the app's own. An App Bundle carries its own."
+    required: false
+    default: ""
   api-url:
     description: "Atomic API base URL. Leave the default unless you were given another one."
     required: false
@@ -54,3 +58,4 @@ runs:
         ATOMIC_FAIL_ON: ${{ inputs.fail-on }}
         ATOMIC_WAIT_TIMEOUT: ${{ inputs.wait-timeout }}
         ATOMIC_SARIF_OUTPUT: ${{ inputs.sarif-output }}
+        ATOMIC_MAPPING_PATH: ${{ inputs.mapping-path }}
