@@ -53,6 +53,9 @@ _APK_CONTENT_TYPE = "application/vnd.android.package-archive"
 _MAPPING_CONTENT_TYPE = "text/plain"
 _OVERVIEW_RULE = "code.app_overview.summary"
 _REASON_CHARS = 200
+_NOTE_CHARS = 2000  # one paragraph of the scan's limits, as printed
+# What the two notes about an uploaded mapping file share: `_mapping_outcome` already says it.
+_MAPPING_NOTE = "R8 mapping file uploaded with this scan"
 # Our own name on every request: the CDN in front of the API refuses urllib's
 # default `Python-urllib/3.x` (HTTP 403, "error code: 1010").
 _USER_AGENT = "atomic-scan-action/1 (+https://github.com/atomicsecurity/scan-action)"
@@ -301,6 +304,29 @@ def _mapping_outcome(findings: list[dict[str, Any]]) -> None:
     )
 
 
+def _limits(page: Mapping[str, Any]) -> list[str]:
+    """The scan's "Limits of these results" (`coverage_note`: one paragraph per cause, a blank
+    line between), each made one printable, bounded line."""
+    note = page.get("coverage_note")
+    if not isinstance(note, str):
+        return []
+    lines = (
+        "".join(c if c.isprintable() else " " for c in part.strip()[:_NOTE_CHARS])
+        for part in note.split("\n\n")
+    )
+    return [line for line in lines if line.strip()]
+
+
+def _warn_limits(limits: list[str], mapping_sent: bool) -> None:
+    """One warning per limit. A note about the mapping file sent with the scan is left to
+    `_mapping_outcome`, which already said what became of it."""
+    for line in limits:
+        if mapping_sent and _MAPPING_NOTE in line:
+            continue
+        # `%` is the workflow command escape character: keep the text as written
+        _log(f"::warning title=Limits of these results::{line.replace('%', '%25')}")
+
+
 def _write_github(env: Mapping[str, str], scan_id: str, url: str, blocking: int) -> None:
     out = env.get("GITHUB_OUTPUT")
     if out:
@@ -308,18 +334,26 @@ def _write_github(env: Mapping[str, str], scan_id: str, url: str, blocking: int)
             fh.write(f"scan-id={scan_id}\nscan-url={url}\nblocking-findings={blocking}\n")
 
 
-def _write_summary(env: Mapping[str, str], url: str, counts: dict[str, int], verdict: str) -> None:
+def _write_summary(
+    env: Mapping[str, str],
+    url: str,
+    counts: dict[str, int],
+    verdict: str,
+    limits: list[str] | None = None,
+) -> None:
     path = env.get("GITHUB_STEP_SUMMARY")
     if not path:
         return
     rows = "".join(f"| {s.capitalize()} | {counts[s]} |\n" for s in reversed(_SEVERITY_ORDER))
+    notes = "".join(f"{line}\n\n" for line in limits or [])
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(
             "### Atomic App Scanner\n\n"
             f"{verdict}\n\n"
             "| Severity | Vulnerabilities |\n|---|---|\n"
             f"{rows}\n"
-            f"[Open the full report]({url})\n"
+            + (f"**Limits of these results**\n\n{notes}" if notes else "")
+            + f"[Open the full report]({url})\n"
         )
 
 
@@ -497,6 +531,8 @@ def main(
 
     if mapping_sent:
         _mapping_outcome(list(findings.values()))
+    limits = _limits(page)
+    _warn_limits(limits, mapping_sent)
 
     # 6. The verdict.
     failed, counts, blocking = gate_result(list(findings.values()), fail_on)
@@ -505,10 +541,10 @@ def main(
     _write_github(env, scan_id, scan_url, blocking)
     if failed:
         verdict = f"{blocking} finding(s) at or above '{fail_on}'"
-        _write_summary(env, scan_url, counts, f"**Failed:** {verdict}.")
+        _write_summary(env, scan_url, counts, f"**Failed:** {verdict}.", limits)
         _log(f"::error::{verdict}, failing the build")
         return EXIT_GATE
-    _write_summary(env, scan_url, counts, f"**Passed:** nothing at or above '{fail_on}'.")
+    _write_summary(env, scan_url, counts, f"**Passed:** nothing at or above '{fail_on}'.", limits)
     _log(f"Atomic scan passed: no findings at or above '{fail_on}'.")
     return EXIT_PASSED
 

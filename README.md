@@ -47,6 +47,9 @@ left out, and the step still passes or fails on the findings. An App Bundle carr
 so `mapping-path` is not needed there. Pass it on every build or on none: code-scanning alerts
 are keyed on the real names when a map was used and on the renamed ones when not.
 
+Without it, a build R8 renamed gets a warning that says how many findings point at renamed
+classes (whose owner the scan can't tell) and which mapping file the build wrote (its map id).
+
 ### Inputs
 
 | Input          | Required | Default                          | Description                                                 |
@@ -123,7 +126,8 @@ build's R8 `mapping.txt`) are optional.
 The script creates a scan, uploads the file (and the mapping file, when given) straight to
 storage (neither passes through the API), starts the scan and follows it to the end. Then it counts the vulnerabilities that are
 not marked as false positives. Observations (app inventory, posture notes) never block a
-build.
+build. What limits the scan's results (a packed APK, renamed code without a mapping file) is
+printed as a warning and added to the job summary; it never fails the build either.
 
 | Exit code | Meaning                                                        |
 | --------- | -------------------------------------------------------------- |

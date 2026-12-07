@@ -939,3 +939,98 @@ def test_the_action_declares_the_mapping_input() -> None:
     action = (pathlib.Path(__file__).parent / "action.yml").read_text()
     assert "  mapping-path:\n" in action
     assert "ATOMIC_MAPPING_PATH: ${{ inputs.mapping-path }}" in action
+
+
+# --------------------------------------------------------------------------- #
+# The scan's limits ("Limits of these results")
+# --------------------------------------------------------------------------- #
+
+RENAMED = (
+    "R8 renamed this build's classes and the scan had no mapping file for it: 48 findings point "
+    "at classes in R8's short renamed packages (such as H1.d), whose owner the scan can't tell."
+)
+PACKED = "This APK appears to be protected by DexProtector (packer / app-shielding)."
+
+
+def _finished_with(fake: Fake, note: str | None) -> None:
+    last = page([finding(3, "info", kind="observation")], 3, "succeeded")
+    last["coverage_note"] = note
+    fake.on("GET", f"/v1/scans/{SCAN_ID}/findings", (200, last))
+
+
+def test_each_limit_of_the_scan_is_a_warning(run: Any, fake: Fake) -> None:
+    _finished_with(fake, f"{PACKED}\n\n{RENAMED}")
+    code, text, _ = run()
+    assert code == 0  # a warning, never a failed build
+    warnings = [x for x in text.splitlines() if x.startswith("::warning")]
+    assert warnings == [
+        f"::warning title=Limits of these results::{PACKED}",
+        f"::warning title=Limits of these results::{RENAMED}",
+    ]
+
+
+def test_the_limits_are_in_the_job_summary(run: Any, fake: Fake, tmp_path: pathlib.Path) -> None:
+    _finished_with(fake, f"{PACKED}\n\n{RENAMED}")
+    summary = tmp_path / "summary.md"
+    assert run(GITHUB_STEP_SUMMARY=str(summary))[0] == 0
+    text = summary.read_text()
+    assert f"**Limits of these results**\n\n{PACKED}\n\n{RENAMED}\n\n[Open the full report]" in text
+
+
+@pytest.mark.parametrize("note", [None, "", "\n\n"], ids=["none", "empty", "blank"])
+def test_a_scan_without_limits_warns_of_nothing(
+    run: Any, fake: Fake, tmp_path: pathlib.Path, note: str | None
+) -> None:
+    _finished_with(fake, note)
+    summary = tmp_path / "summary.md"
+    code, text, _ = run(GITHUB_STEP_SUMMARY=str(summary))
+    assert code == 0
+    assert "::warning" not in text
+    assert "Limits" not in summary.read_text()
+
+
+def test_a_limit_is_one_line_bounded_and_escaped(run: Any, fake: Fake) -> None:
+    """The note is the API's text: it may not start a workflow command of its own, and `%` (the
+    command escape character) must print as written."""
+    _finished_with(fake, "50% renamed\n::error::forged\r" + "x" * 3000)
+    _code, text, _ = run()
+    [line] = [x for x in text.splitlines() if x.startswith("::warning")]
+    assert line.startswith("::warning title=Limits of these results::50%25 renamed ::error::forged")
+    assert "x" * 1960 in line and "x" * 2000 not in line
+    assert not any(x.startswith("::error::forged") for x in text.splitlines())
+
+
+def test_a_mapping_note_is_left_to_the_mapping_outcome(
+    run: Any, fake: Fake, tmp_path: pathlib.Path
+) -> None:
+    """With a mapping file sent, the run already warns that it wasn't used: the scan's note
+    saying the same is not repeated, its other limits are."""
+    _created_with_mapping(fake, {"Content-Type": "text/plain"})
+    status = {"used": False, "reason": "a DEX was built by another R8 run"}
+    last = page([overview(status)], 9, "succeeded")
+    mapping_note = (
+        "The R8 mapping file uploaded with this scan was not used (a DEX was built by another R8 "
+        "run), so findings show R8's renamed names."
+    )
+    last["coverage_note"] = f"{PACKED}\n\n{mapping_note}"
+    fake.on("GET", f"/v1/scans/{SCAN_ID}/findings", (200, last))
+    _code, text, _ = run(ATOMIC_MAPPING_PATH=_mapping(tmp_path))
+    warnings = [x for x in text.splitlines() if x.startswith("::warning")]
+    assert warnings == [
+        "::warning::The R8 mapping file was not used (a DEX was built by another R8 run): "
+        "findings show R8's renamed names. Send the mapping.txt of this exact build.",
+        f"::warning title=Limits of these results::{PACKED}",
+    ]
+
+
+def test_a_failed_gate_keeps_the_limits_in_its_summary(
+    run: Any, fake: Fake, tmp_path: pathlib.Path
+) -> None:
+    last = page([finding(1, "critical")], 1, "succeeded")
+    last["coverage_note"] = RENAMED
+    fake.on("GET", f"/v1/scans/{SCAN_ID}/findings", (200, last))
+    summary = tmp_path / "summary.md"
+    code, text, _ = run(GITHUB_STEP_SUMMARY=str(summary))
+    assert code == 1
+    assert f"::warning title=Limits of these results::{RENAMED}" in text
+    assert RENAMED in summary.read_text()
