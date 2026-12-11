@@ -764,3 +764,273 @@ def test_a_first_409_on_start_is_still_an_error(run: Any, fake: Fake) -> None:
         (409, {"detail": "upload not found in storage; PUT to upload_url first"}),
     )
     assert run()[0] == 2
+
+
+# --------------------------------------------------------------------------- #
+# An R8 mapping file uploaded beside the APK
+# --------------------------------------------------------------------------- #
+
+MAPPING = b"# pg_map_id: 1234567\ncom.example.A -> a:\n"
+
+
+def _mapping(tmp_path: pathlib.Path) -> str:
+    path = tmp_path / "mapping.txt"
+    path.write_bytes(MAPPING)
+    return str(path)
+
+
+def _created_with_mapping(fake: Fake, headers: dict | None = None) -> None:
+    body: dict[str, Any] = {
+        "scan_id": SCAN_ID,
+        "status": "pending_upload",
+        "upload_url": f"{fake.base}/storage/obj?X-Amz-Signature=abc",
+        "upload_headers": {"Content-Type": "application/vnd.android.package-archive"},
+        "mapping_upload_url": f"{fake.base}/storage/map?X-Amz-Signature=def",
+    }
+    if headers is not None:
+        body["mapping_upload_headers"] = headers
+    fake.on("POST", "/v1/scans", (201, body))
+    fake.on("PUT", "/storage/map", (200, b""))
+
+
+def overview(status: dict | None) -> dict:
+    evidence = {} if status is None else {"r8_map_upload": status}
+    return {
+        **finding(9, "info", kind="observation"),
+        "rule_id": "code.app_overview.summary",
+        "evidence": evidence,
+    }
+
+
+def test_without_a_mapping_file_nothing_changes(run: Any, fake: Fake) -> None:
+    code, text, _ = run(ATOMIC_MAPPING_PATH="")
+    assert code == 0
+    assert json.loads(fake.sent("POST", "/v1/scans")[0]["body"]) == {
+        "filename": "app-release.apk",
+        "size_bytes": len(APK),
+    }
+    assert "mapping" not in text.lower()
+
+
+def test_the_mapping_file_is_declared_and_uploaded_before_the_apk(
+    run: Any, fake: Fake, tmp_path: pathlib.Path
+) -> None:
+    _created_with_mapping(fake, {"Content-Type": "text/plain"})
+    code, _text, _ = run(ATOMIC_MAPPING_PATH=_mapping(tmp_path))
+    assert code == 0
+    created = json.loads(fake.sent("POST", "/v1/scans")[0]["body"])
+    assert created["mapping_size_bytes"] == len(MAPPING)
+    order = [(r["method"], r["path"]) for r in fake.requests]
+    assert order[:4] == [
+        ("POST", "/v1/scans"),
+        ("PUT", "/storage/map"),
+        ("PUT", "/storage/obj"),
+        ("POST", f"/v1/scans/{SCAN_ID}/start"),
+    ]
+    put = fake.sent("PUT", "/storage/map")[0]
+    assert put["body"] == MAPPING
+    assert put["headers"]["content-type"] == "text/plain"
+    assert put["headers"]["content-length"] == str(len(MAPPING))
+    assert put["query"] == "X-Amz-Signature=def"
+    assert "authorization" not in put["headers"]
+
+
+def test_the_mapping_content_type_has_a_default(
+    run: Any, fake: Fake, tmp_path: pathlib.Path
+) -> None:
+    _created_with_mapping(fake, headers=None)
+    assert run(ATOMIC_MAPPING_PATH=_mapping(tmp_path))[0] == 0
+    assert fake.sent("PUT", "/storage/map")[0]["headers"]["content-type"] == "text/plain"
+
+
+def test_a_missing_mapping_file_is_an_error_before_any_call(
+    run: Any, fake: Fake, tmp_path: pathlib.Path
+) -> None:
+    code, text, _ = run(ATOMIC_MAPPING_PATH=str(tmp_path / "nope.txt"))
+    assert code == 2
+    assert "No mapping file at mapping-path" in text
+    assert fake.requests == []
+
+
+def test_a_rejected_mapping_upload_is_an_error(
+    run: Any, fake: Fake, tmp_path: pathlib.Path
+) -> None:
+    _created_with_mapping(fake, {"Content-Type": "text/plain"})
+    fake.on("PUT", "/storage/map", (403, b"<Error><Code>SignatureDoesNotMatch</Code></Error>"))
+    code, text, _ = run(ATOMIC_MAPPING_PATH=_mapping(tmp_path))
+    assert code == 2
+    assert "The mapping file upload failed (HTTP 403" in text
+    assert fake.sent("PUT", "/storage/obj") == []
+    assert fake.sent("POST", f"/v1/scans/{SCAN_ID}/start") == []
+
+
+def test_an_api_that_takes_no_mapping_file_scans_without_it(
+    run: Any, fake: Fake, tmp_path: pathlib.Path
+) -> None:
+    """The default happy-path answer names no mapping URL: the API ignored the field."""
+    code, text, _ = run(ATOMIC_MAPPING_PATH=_mapping(tmp_path))
+    assert code == 0
+    assert "::warning::The API did not take the mapping file" in text
+    assert fake.sent("PUT", "/storage/obj")
+    assert not any(r["path"] == "/storage/map" for r in fake.requests)
+
+
+def test_the_run_says_the_mapping_file_was_used(
+    run: Any, fake: Fake, tmp_path: pathlib.Path
+) -> None:
+    _created_with_mapping(fake, {"Content-Type": "text/plain"})
+    status = {"used": True, "map_id": "1234567", "classes": 5302}
+    fake.on("GET", f"/v1/scans/{SCAN_ID}/findings", (200, page([overview(status)], 9, "succeeded")))
+    code, text, _ = run(ATOMIC_MAPPING_PATH=_mapping(tmp_path))
+    assert code == 0
+    assert "::notice::The R8 mapping file was used (5,302 classes)" in text
+
+
+def test_the_run_warns_when_the_mapping_file_was_not_used(
+    run: Any, fake: Fake, tmp_path: pathlib.Path
+) -> None:
+    _created_with_mapping(fake, {"Content-Type": "text/plain"})
+    status = {"used": False, "reason": "a DEX was built by another R8 run"}
+    fake.on("GET", f"/v1/scans/{SCAN_ID}/findings", (200, page([overview(status)], 9, "succeeded")))
+    code, text, _ = run(ATOMIC_MAPPING_PATH=_mapping(tmp_path))
+    assert code == 0  # a warning, not a failed build
+    assert "::warning::The R8 mapping file was not used (a DEX was built by another R8 run)" in text
+
+
+def test_the_mapping_warning_is_one_line_and_bounded(
+    run: Any, fake: Fake, tmp_path: pathlib.Path
+) -> None:
+    _created_with_mapping(fake, {"Content-Type": "text/plain"})
+    status = {"used": False, "reason": "line\n::error::forged" + "x" * 500}
+    fake.on("GET", f"/v1/scans/{SCAN_ID}/findings", (200, page([overview(status)], 9, "succeeded")))
+    _code, text, _ = run(ATOMIC_MAPPING_PATH=_mapping(tmp_path))
+    [line] = [x for x in text.splitlines() if "was not used" in x]
+    assert "\n::error::forged" not in text
+    assert "x" * 201 not in line
+
+
+@pytest.mark.parametrize("items", [[overview(None)], []], ids=["silent", "no-overview"])
+def test_a_mapping_file_nobody_reports_on_is_a_warning(
+    run: Any, fake: Fake, tmp_path: pathlib.Path, items: list[dict]
+) -> None:
+    """An older scanner ignores the file, and a disabled or failed overview says nothing: the
+    run must not read as if the map was used."""
+    _created_with_mapping(fake, {"Content-Type": "text/plain"})
+    fake.on("GET", f"/v1/scans/{SCAN_ID}/findings", (200, page(items, 9, "succeeded")))
+    code, text, _ = run(ATOMIC_MAPPING_PATH=_mapping(tmp_path))
+    assert code == 0
+    assert "::warning::Could not tell whether the scan used the R8 mapping file" in text
+    assert "was used" not in text and "was not used" not in text
+
+
+def test_an_app_bundles_own_map_is_a_notice_not_a_warning(
+    run: Any, fake: Fake, tmp_path: pathlib.Path
+) -> None:
+    _created_with_mapping(fake, {"Content-Type": "text/plain"})
+    item = overview({"used": False, "reason": "the App Bundle's own R8 map was used"})
+    item["evidence"]["artifact"] = {"bundle_metadata": {"r8_map": {"used": True, "classes": 7}}}
+    fake.on("GET", f"/v1/scans/{SCAN_ID}/findings", (200, page([item], 9, "succeeded")))
+    _code, text, _ = run(ATOMIC_MAPPING_PATH=_mapping(tmp_path))
+    assert "::notice::The App Bundle's own R8 map was used (7 classes)" in text
+    assert "::warning::" not in text
+
+
+def test_the_action_declares_the_mapping_input() -> None:
+    action = (pathlib.Path(__file__).parent / "action.yml").read_text()
+    assert "  mapping-path:\n" in action
+    assert "ATOMIC_MAPPING_PATH: ${{ inputs.mapping-path }}" in action
+
+
+# --------------------------------------------------------------------------- #
+# The scan's limits ("Limits of these results")
+# --------------------------------------------------------------------------- #
+
+RENAMED = (
+    "R8 renamed this build's classes and the scan had no mapping file for it: 48 findings point "
+    "at classes in R8's short renamed packages (such as H1.d), whose owner the scan can't tell."
+)
+PACKED = "This APK appears to be protected by DexProtector (packer / app-shielding)."
+
+
+def _finished_with(fake: Fake, note: str | None) -> None:
+    last = page([finding(3, "info", kind="observation")], 3, "succeeded")
+    last["coverage_note"] = note
+    fake.on("GET", f"/v1/scans/{SCAN_ID}/findings", (200, last))
+
+
+def test_each_limit_of_the_scan_is_a_warning(run: Any, fake: Fake) -> None:
+    _finished_with(fake, f"{PACKED}\n\n{RENAMED}")
+    code, text, _ = run()
+    assert code == 0  # a warning, never a failed build
+    warnings = [x for x in text.splitlines() if x.startswith("::warning")]
+    assert warnings == [
+        f"::warning title=Limits of these results::{PACKED}",
+        f"::warning title=Limits of these results::{RENAMED}",
+    ]
+
+
+def test_the_limits_are_in_the_job_summary(run: Any, fake: Fake, tmp_path: pathlib.Path) -> None:
+    _finished_with(fake, f"{PACKED}\n\n{RENAMED}")
+    summary = tmp_path / "summary.md"
+    assert run(GITHUB_STEP_SUMMARY=str(summary))[0] == 0
+    text = summary.read_text()
+    assert f"**Limits of these results**\n\n{PACKED}\n\n{RENAMED}\n\n[Open the full report]" in text
+
+
+@pytest.mark.parametrize("note", [None, "", "\n\n"], ids=["none", "empty", "blank"])
+def test_a_scan_without_limits_warns_of_nothing(
+    run: Any, fake: Fake, tmp_path: pathlib.Path, note: str | None
+) -> None:
+    _finished_with(fake, note)
+    summary = tmp_path / "summary.md"
+    code, text, _ = run(GITHUB_STEP_SUMMARY=str(summary))
+    assert code == 0
+    assert "::warning" not in text
+    assert "Limits" not in summary.read_text()
+
+
+def test_a_limit_is_one_line_bounded_and_escaped(run: Any, fake: Fake) -> None:
+    """The note is the API's text: it may not start a workflow command of its own, and `%` (the
+    command escape character) must print as written."""
+    _finished_with(fake, "50% renamed\n::error::forged\r" + "x" * 3000)
+    _code, text, _ = run()
+    [line] = [x for x in text.splitlines() if x.startswith("::warning")]
+    assert line.startswith("::warning title=Limits of these results::50%25 renamed ::error::forged")
+    assert "x" * 1960 in line and "x" * 2000 not in line
+    assert not any(x.startswith("::error::forged") for x in text.splitlines())
+
+
+def test_a_mapping_note_is_left_to_the_mapping_outcome(
+    run: Any, fake: Fake, tmp_path: pathlib.Path
+) -> None:
+    """With a mapping file sent, the run already warns that it wasn't used: the scan's note
+    saying the same is not repeated, its other limits are."""
+    _created_with_mapping(fake, {"Content-Type": "text/plain"})
+    status = {"used": False, "reason": "a DEX was built by another R8 run"}
+    last = page([overview(status)], 9, "succeeded")
+    mapping_note = (
+        "The R8 mapping file uploaded with this scan was not used (a DEX was built by another R8 "
+        "run), so findings show R8's renamed names."
+    )
+    last["coverage_note"] = f"{PACKED}\n\n{mapping_note}"
+    fake.on("GET", f"/v1/scans/{SCAN_ID}/findings", (200, last))
+    _code, text, _ = run(ATOMIC_MAPPING_PATH=_mapping(tmp_path))
+    warnings = [x for x in text.splitlines() if x.startswith("::warning")]
+    assert warnings == [
+        "::warning::The R8 mapping file was not used (a DEX was built by another R8 run): "
+        "findings show R8's renamed names. Send the mapping.txt of this exact build.",
+        f"::warning title=Limits of these results::{PACKED}",
+    ]
+
+
+def test_a_failed_gate_keeps_the_limits_in_its_summary(
+    run: Any, fake: Fake, tmp_path: pathlib.Path
+) -> None:
+    last = page([finding(1, "critical")], 1, "succeeded")
+    last["coverage_note"] = RENAMED
+    fake.on("GET", f"/v1/scans/{SCAN_ID}/findings", (200, last))
+    summary = tmp_path / "summary.md"
+    code, text, _ = run(GITHUB_STEP_SUMMARY=str(summary))
+    assert code == 1
+    assert f"::warning title=Limits of these results::{RENAMED}" in text
+    assert RENAMED in summary.read_text()

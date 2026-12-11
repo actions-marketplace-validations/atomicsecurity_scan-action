@@ -10,7 +10,7 @@ inputs:
     description: "Atomic API key (ask_live_...). Store it as a repository or organization secret."
     required: true
   apk-path:
-    description: "Path to the APK to scan (e.g. app/build/outputs/apk/release/app-release.apk)."
+    description: "Path to the APK or App Bundle to scan (e.g. app/build/outputs/apk/release/app-release.apk or app/build/outputs/bundle/release/app-release.aab)."
     required: true
   fail-on:
     description: "Lowest severity that fails the build: info | low | medium | high | critical."
@@ -22,6 +22,10 @@ inputs:
     default: "1800"
   sarif-output:
     description: "Optional path to write SARIF results to (feed into github/codeql-action/upload-sarif)."
+    required: false
+    default: ""
+  mapping-path:
+    description: "Optional path to the R8 mapping file of the same build (e.g. app/build/outputs/mapping/release/mapping.txt). With it, findings show real class names and library code R8 renamed is not counted as the app's own. An App Bundle carries its own."
     required: false
     default: ""
   api-url:
@@ -54,3 +58,4 @@ runs:
         ATOMIC_FAIL_ON: ${{ inputs.fail-on }}
         ATOMIC_WAIT_TIMEOUT: ${{ inputs.wait-timeout }}
         ATOMIC_SARIF_OUTPUT: ${{ inputs.sarif-output }}
+        ATOMIC_MAPPING_PATH: ${{ inputs.mapping-path }}

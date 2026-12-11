@@ -12,7 +12,8 @@ and in any other CI that has Python 3.9 or newer:
 
 Environment: ATOMIC_API_KEY, ATOMIC_APK_PATH (required); ATOMIC_API_URL
 (default https://atomicsecurity.app/api), ATOMIC_FAIL_ON (default critical),
-ATOMIC_WAIT_TIMEOUT (seconds, default 1800), ATOMIC_SARIF_OUTPUT (a path).
+ATOMIC_WAIT_TIMEOUT (seconds, default 1800), ATOMIC_SARIF_OUTPUT (a path),
+ATOMIC_MAPPING_PATH (the build's R8 mapping.txt, optional).
 
 Exit codes: 0 passed; 1 the gate failed; 2 the scan could not be started (key,
 credits, upload, inputs); 3 the scan did not finish or did not succeed.
@@ -48,6 +49,13 @@ _START_TRIES = 3
 # The upload URL is presigned for exactly this content type (and length); the
 # API names it in `upload_headers`, this is the fallback for one that does not.
 _APK_CONTENT_TYPE = "application/vnd.android.package-archive"
+# The same for the R8 mapping file (`mapping_upload_headers`).
+_MAPPING_CONTENT_TYPE = "text/plain"
+_OVERVIEW_RULE = "code.app_overview.summary"
+_REASON_CHARS = 200
+_NOTE_CHARS = 2000  # one paragraph of the scan's limits, as printed
+# What the two notes about an uploaded mapping file share: `_mapping_outcome` already says it.
+_MAPPING_NOTE = "R8 mapping file uploaded with this scan"
 # Our own name on every request: the CDN in front of the API refuses urllib's
 # default `Python-urllib/3.x` (HTTP 403, "error code: 1010").
 _USER_AGENT = "atomic-scan-action/1 (+https://github.com/atomicsecurity/scan-action)"
@@ -249,6 +257,76 @@ def _log(line: str) -> None:
     print(line, flush=True)
 
 
+def _one_line(text: str) -> str:
+    """Text from the API made safe for a workflow command: one line, bounded (a newline in it
+    would start a command of its own)."""
+    return "".join(c if c.isprintable() else " " for c in text[:_REASON_CHARS])
+
+
+def _classes(status: dict[str, Any]) -> str:
+    classes = status.get("classes")
+    known = isinstance(classes, int) and not isinstance(classes, bool)
+    return f" ({classes:,} classes)" if known else ""
+
+
+def _mapping_outcome(findings: list[dict[str, Any]]) -> None:
+    """Say whether the scan used the R8 mapping file sent with it, from the app overview's
+    evidence (`r8_map_upload`). When nothing says so (an older scanner ignores the file, or the
+    overview did not run), warn: the run must not read as if the map was used."""
+    for f in findings:
+        if f.get("rule_id") != _OVERVIEW_RULE:
+            continue
+        evidence = f.get("evidence")
+        evidence = evidence if isinstance(evidence, dict) else {}
+        status = evidence.get("r8_map_upload")
+        if not isinstance(status, dict):
+            break
+        if status.get("used") is True:
+            _log(f"::notice::The R8 mapping file was used{_classes(status)}")
+            return
+        artifact = evidence.get("artifact")
+        metadata = artifact.get("bundle_metadata") if isinstance(artifact, dict) else None
+        bundle_map = metadata.get("r8_map") if isinstance(metadata, dict) else None
+        if isinstance(bundle_map, dict) and bundle_map.get("used") is True:
+            # A map WAS applied: the bundle's own, which came from the build itself.
+            _log(f"::notice::The App Bundle's own R8 map was used{_classes(bundle_map)}")
+            return
+        reason = status.get("reason")
+        why = _one_line(reason) if isinstance(reason, str) and reason else "no reason given"
+        _log(
+            f"::warning::The R8 mapping file was not used ({why}): findings show R8's "
+            "renamed names. Send the mapping.txt of this exact build."
+        )
+        return
+    _log(
+        "::warning::Could not tell whether the scan used the R8 mapping file: the scan's "
+        "overview does not say. Findings may show R8's renamed names."
+    )
+
+
+def _limits(page: Mapping[str, Any]) -> list[str]:
+    """The scan's "Limits of these results" (`coverage_note`: one paragraph per cause, a blank
+    line between), each made one printable, bounded line."""
+    note = page.get("coverage_note")
+    if not isinstance(note, str):
+        return []
+    lines = (
+        "".join(c if c.isprintable() else " " for c in part.strip()[:_NOTE_CHARS])
+        for part in note.split("\n\n")
+    )
+    return [line for line in lines if line.strip()]
+
+
+def _warn_limits(limits: list[str], mapping_sent: bool) -> None:
+    """One warning per limit. A note about the mapping file sent with the scan is left to
+    `_mapping_outcome`, which already said what became of it."""
+    for line in limits:
+        if mapping_sent and _MAPPING_NOTE in line:
+            continue
+        # `%` is the workflow command escape character: keep the text as written
+        _log(f"::warning title=Limits of these results::{line.replace('%', '%25')}")
+
+
 def _write_github(env: Mapping[str, str], scan_id: str, url: str, blocking: int) -> None:
     out = env.get("GITHUB_OUTPUT")
     if out:
@@ -256,18 +334,26 @@ def _write_github(env: Mapping[str, str], scan_id: str, url: str, blocking: int)
             fh.write(f"scan-id={scan_id}\nscan-url={url}\nblocking-findings={blocking}\n")
 
 
-def _write_summary(env: Mapping[str, str], url: str, counts: dict[str, int], verdict: str) -> None:
+def _write_summary(
+    env: Mapping[str, str],
+    url: str,
+    counts: dict[str, int],
+    verdict: str,
+    limits: list[str] | None = None,
+) -> None:
     path = env.get("GITHUB_STEP_SUMMARY")
     if not path:
         return
     rows = "".join(f"| {s.capitalize()} | {counts[s]} |\n" for s in reversed(_SEVERITY_ORDER))
+    notes = "".join(f"{line}\n\n" for line in limits or [])
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(
             "### Atomic App Scanner\n\n"
             f"{verdict}\n\n"
             "| Severity | Vulnerabilities |\n|---|---|\n"
             f"{rows}\n"
-            f"[Open the full report]({url})\n"
+            + (f"**Limits of these results**\n\n{notes}" if notes else "")
+            + f"[Open the full report]({url})\n"
         )
 
 
@@ -282,6 +368,7 @@ def main(
     apk_path = env.get("ATOMIC_APK_PATH") or ""
     fail_on = (env.get("ATOMIC_FAIL_ON") or "critical").strip().lower()
     sarif_out = (env.get("ATOMIC_SARIF_OUTPUT") or "").strip()
+    mapping_path = (env.get("ATOMIC_MAPPING_PATH") or "").strip()
 
     # Inputs first: nothing is uploaded for a run that cannot be judged.
     if fail_on not in _SEVERITY_ORDER:
@@ -301,18 +388,23 @@ def main(
     if not os.path.isfile(apk_path):
         _log(f"::error::No APK at apk-path '{apk_path}'")
         return EXIT_NOT_STARTED
+    if mapping_path and not os.path.isfile(mapping_path):
+        _log(f"::error::No mapping file at mapping-path '{mapping_path}'")
+        return EXIT_NOT_STARTED
 
     size = os.path.getsize(apk_path)
     filename = os.path.basename(apk_path)
     deadline = clock() + wait_timeout
+    request: dict[str, Any] = {"filename": filename, "size_bytes": size}
+    mapping_size = os.path.getsize(mapping_path) if mapping_path else 0
+    if mapping_path:
+        request["mapping_size_bytes"] = mapping_size
 
     # 1. Create. A full workspace or queue is waited out, not failed on: two
     #    pipelines that run at once should queue.
     while True:
         try:
-            created = _api(
-                "POST", f"{api_url}/v1/scans", token, {"filename": filename, "size_bytes": size}
-            )
+            created = _api("POST", f"{api_url}/v1/scans", token, request)
             break
         except ApiError as exc:
             if exc.status not in (429, 503):
@@ -333,7 +425,23 @@ def main(
     scan_url = dashboard_url(api_url, scan_id)
     _log(f"::notice::Atomic scan {scan_id} created, uploading {filename} ({size} bytes)")
 
-    # 2. Upload, straight to storage.
+    # 2. Upload, straight to storage: the mapping file first (when there is one), then the APK.
+    mapping_sent = False
+    if mapping_path:
+        mapping_url = created.get("mapping_upload_url")
+        if not mapping_url:
+            _log("::warning::The API did not take the mapping file; scanning without it")
+        else:
+            headers = created.get("mapping_upload_headers") or {
+                "Content-Type": _MAPPING_CONTENT_TYPE
+            }
+            try:
+                _upload(mapping_path, mapping_url, mapping_size, headers)
+            except UploadError as exc:
+                what = f"HTTP {exc.status}: {exc.text}" if exc.status else exc.text
+                _log(f"::error::The mapping file upload failed ({what})")
+                return EXIT_NOT_STARTED
+            mapping_sent = True
     upload_headers = created.get("upload_headers") or {"Content-Type": _APK_CONTENT_TYPE}
     try:
         _upload(apk_path, created["upload_url"], size, upload_headers)
@@ -421,6 +529,11 @@ def main(
                 fh.write(sarif)
             _log(f"::notice::SARIF written to {sarif_out}")
 
+    if mapping_sent:
+        _mapping_outcome(list(findings.values()))
+    limits = _limits(page)
+    _warn_limits(limits, mapping_sent)
+
     # 6. The verdict.
     failed, counts, blocking = gate_result(list(findings.values()), fail_on)
     summary = ", ".join(f"{counts[s]} {s}" for s in reversed(_SEVERITY_ORDER) if counts[s])
@@ -428,10 +541,10 @@ def main(
     _write_github(env, scan_id, scan_url, blocking)
     if failed:
         verdict = f"{blocking} finding(s) at or above '{fail_on}'"
-        _write_summary(env, scan_url, counts, f"**Failed:** {verdict}.")
+        _write_summary(env, scan_url, counts, f"**Failed:** {verdict}.", limits)
         _log(f"::error::{verdict}, failing the build")
         return EXIT_GATE
-    _write_summary(env, scan_url, counts, f"**Passed:** nothing at or above '{fail_on}'.")
+    _write_summary(env, scan_url, counts, f"**Passed:** nothing at or above '{fail_on}'.", limits)
     _log(f"Atomic scan passed: no findings at or above '{fail_on}'.")
     return EXIT_PASSED
 
