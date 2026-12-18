@@ -32,6 +32,7 @@ install, so the report names the upload key instead of rating APK signing.
 A release build made with R8 (`minifyEnabled true`) renames most classes, library code included.
 Pass the `mapping.txt` R8 wrote for the same build and the scan uses it: findings show the real
 class names, and library code R8 renamed is treated as library code instead of the app's own.
+The step sends it gzip-compressed (a .gz file as it is); up to 1 GB uncompressed.
 
 ```yaml
 - uses: atomicsecurity/scan-action@v1
@@ -52,15 +53,15 @@ classes (whose owner the scan can't tell) and which mapping file the build wrote
 
 ### Inputs
 
-| Input          | Required | Default                          | Description                                                 |
-| -------------- | -------- | -------------------------------- | ----------------------------------------------------------- |
-| `api-key`      | yes      |                                  | Atomic API key (`ask_live_...`). Pass it from a secret.     |
-| `apk-path`     | yes      |                                  | Path to the APK or App Bundle (`.aab`) to scan.             |
-| `fail-on`      | no       | `critical`                       | Lowest severity that fails the build.                       |
-| `wait-timeout` | no       | `1800`                           | Seconds to wait for a free slot and for the scan to finish. |
-| `sarif-output` | no       |                                  | If set, write SARIF to this path.                           |
-| `mapping-path` | no       |                                  | The build's R8 `mapping.txt`, to send with the APK.         |
-| `api-url`      | no       | `https://atomicsecurity.app/api` | Leave the default unless you were given another one.        |
+| Input          | Required | Default                          | Description                                                         |
+| -------------- | -------- | -------------------------------- | ------------------------------------------------------------------- |
+| `api-key`      | yes      |                                  | Atomic API key (`ask_live_...`). Pass it from a secret.             |
+| `apk-path`     | yes      |                                  | Path to the APK or App Bundle (`.aab`) to scan.                     |
+| `fail-on`      | no       | `critical`                       | Lowest severity that fails the build.                               |
+| `wait-timeout` | no       | `1800`                           | Seconds to wait for a free slot and for the scan to finish.         |
+| `sarif-output` | no       |                                  | If set, write SARIF to this path.                                   |
+| `mapping-path` | no       |                                  | The build's R8 `mapping.txt` (or a `.gz` of it), sent with the APK. |
+| `api-url`      | no       | `https://atomicsecurity.app/api` | Leave the default unless you were given another one.                |
 
 ### Outputs
 

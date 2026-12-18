@@ -21,10 +21,13 @@ credits, upload, inputs); 3 the scan did not finish or did not succeed.
 
 from __future__ import annotations
 
+import gzip
 import http.client
 import json
 import os
+import shutil
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -36,6 +39,8 @@ DEFAULT_API_URL = "https://atomicsecurity.app/api"
 # Low to high. Used for the fail-on threshold comparison.
 _SEVERITY_ORDER = ["info", "low", "medium", "high", "critical"]
 _TERMINAL = {"succeeded", "failed", "timeout", "cancelled"}
+
+_GZIP_MAGIC = b"\x1f\x8b"
 
 EXIT_PASSED, EXIT_GATE, EXIT_NOT_STARTED, EXIT_NOT_FINISHED = 0, 1, 2, 3
 
@@ -357,10 +362,38 @@ def _write_summary(
         )
 
 
+def _gzip_copy(path: str, directory: str) -> str:
+    """The file to upload for the mapping file: a gzip copy written into `directory` (about a
+    tenth of the text), or the file itself when it is gzip already. The scanner reads either."""
+    with open(path, "rb") as src:
+        if src.read(2) == _GZIP_MAGIC:
+            return path
+        src.seek(0)
+        out = os.path.join(directory, "mapping.txt.gz")
+        with open(out, "wb") as raw:
+            with gzip.GzipFile(
+                filename="", mode="wb", compresslevel=6, fileobj=raw, mtime=0
+            ) as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+    return out
+
+
 def main(
     env: Mapping[str, str] = os.environ,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.time,
+) -> int:
+    """Run the Action. Its gzip copy of the mapping file lives in a directory of its own under
+    RUNNER_TEMP (the system's temporary directory elsewhere), removed when the run ends."""
+    base = env.get("RUNNER_TEMP") or None
+    if base is not None and not os.path.isdir(base):
+        base = None
+    with tempfile.TemporaryDirectory(prefix="atomic-scan-", dir=base) as work:
+        return _main(env, sleep, clock, work)
+
+
+def _main(
+    env: Mapping[str, str], sleep: Callable[[float], None], clock: Callable[[], float], work: str
 ) -> int:
     api_url = (env.get("ATOMIC_API_URL") or DEFAULT_API_URL).rstrip("/")
     app_url = dashboard_url(api_url, "").rsplit("/dashboard/", 1)[0]
@@ -396,8 +429,15 @@ def main(
     filename = os.path.basename(apk_path)
     deadline = clock() + wait_timeout
     request: dict[str, Any] = {"filename": filename, "size_bytes": size}
-    mapping_size = os.path.getsize(mapping_path) if mapping_path else 0
+    mapping_upload = ""
     if mapping_path:
+        try:
+            mapping_upload = _gzip_copy(mapping_path, work)
+        except OSError as exc:
+            _log(f"::error::Could not prepare the mapping file for upload ({exc})")
+            return EXIT_NOT_STARTED
+    mapping_size = os.path.getsize(mapping_upload) if mapping_upload else 0
+    if mapping_upload:
         request["mapping_size_bytes"] = mapping_size
 
     # 1. Create. A full workspace or queue is waited out, not failed on: two
@@ -436,7 +476,7 @@ def main(
                 "Content-Type": _MAPPING_CONTENT_TYPE
             }
             try:
-                _upload(mapping_path, mapping_url, mapping_size, headers)
+                _upload(mapping_upload, mapping_url, mapping_size, headers)
             except UploadError as exc:
                 what = f"HTTP {exc.status}: {exc.text}" if exc.status else exc.text
                 _log(f"::error::The mapping file upload failed ({what})")
