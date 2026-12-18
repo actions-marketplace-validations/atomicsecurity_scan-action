@@ -10,6 +10,7 @@ script's clock and sleep are injected, so nothing here waits.
 
 from __future__ import annotations
 
+import gzip
 import http.server
 import json
 import pathlib
@@ -793,6 +794,66 @@ def _created_with_mapping(fake: Fake, headers: dict | None = None) -> None:
     fake.on("PUT", "/storage/map", (200, b""))
 
 
+BIG_MAPPING = b"# pg_map_id: 1234567\n" + b"".join(
+    b"com.example.C%d -> c%d:\n" % (i, i) for i in range(2000)
+)
+
+
+def test_the_mapping_file_is_sent_gzip_compressed(
+    run: Any, fake: Fake, tmp_path: pathlib.Path
+) -> None:
+    path = tmp_path / "mapping.txt"
+    path.write_bytes(BIG_MAPPING)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+    _created_with_mapping(fake, {"Content-Type": "text/plain"})
+    code, _text, _ = run(ATOMIC_MAPPING_PATH=str(path), RUNNER_TEMP=str(runner_temp))
+    assert code == 0
+    put = fake.sent("PUT", "/storage/map")[0]
+    assert gzip.decompress(put["body"]) == BIG_MAPPING
+    assert len(put["body"]) < len(BIG_MAPPING)
+    created = json.loads(fake.sent("POST", "/v1/scans")[0]["body"])
+    assert created["mapping_size_bytes"] == len(put["body"])
+    assert put["headers"]["content-length"] == str(len(put["body"]))
+    assert list(runner_temp.iterdir()) == []  # the gzip copy is gone after the run
+
+
+def test_a_gzip_mapping_file_is_sent_as_it_is(run: Any, fake: Fake, tmp_path: pathlib.Path) -> None:
+    packed = gzip.compress(BIG_MAPPING, mtime=0)
+    path = tmp_path / "mapping.txt.gz"
+    path.write_bytes(packed)
+    _created_with_mapping(fake, {"Content-Type": "text/plain"})
+    code, _text, _ = run(ATOMIC_MAPPING_PATH=str(path))
+    assert code == 0
+    assert fake.sent("PUT", "/storage/map")[0]["body"] == packed
+
+
+@pytest.mark.parametrize("with_mapping", [False, True])
+def test_a_missing_runner_temp_falls_back_to_the_system_temp_dir(
+    run: Any, fake: Fake, tmp_path: pathlib.Path, with_mapping: bool
+) -> None:
+    missing = str(tmp_path / "no-such-dir")
+    if with_mapping:
+        _created_with_mapping(fake, {"Content-Type": "text/plain"})
+        code, _text, _ = run(ATOMIC_MAPPING_PATH=_mapping(tmp_path), RUNNER_TEMP=missing)
+    else:
+        code, _text, _ = run(RUNNER_TEMP=missing)
+    assert code == 0
+
+
+def test_a_mapping_file_that_cannot_be_compressed_stops_the_run(
+    run: Any, fake: Fake, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(path: str, directory: str) -> str:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(a, "_gzip_copy", boom)
+    code, text, _ = run(ATOMIC_MAPPING_PATH=_mapping(tmp_path))
+    assert code == a.EXIT_NOT_STARTED
+    assert "::error::Could not prepare the mapping file for upload (disk full)" in text
+    assert fake.sent("POST", "/v1/scans") == []
+
+
 def overview(status: dict | None) -> dict:
     evidence = {} if status is None else {"r8_map_upload": status}
     return {
@@ -819,7 +880,9 @@ def test_the_mapping_file_is_declared_and_uploaded_before_the_apk(
     code, _text, _ = run(ATOMIC_MAPPING_PATH=_mapping(tmp_path))
     assert code == 0
     created = json.loads(fake.sent("POST", "/v1/scans")[0]["body"])
-    assert created["mapping_size_bytes"] == len(MAPPING)
+    put = fake.sent("PUT", "/storage/map")[0]
+    assert gzip.decompress(put["body"]) == MAPPING
+    assert created["mapping_size_bytes"] == len(put["body"])
     order = [(r["method"], r["path"]) for r in fake.requests]
     assert order[:4] == [
         ("POST", "/v1/scans"),
@@ -827,10 +890,8 @@ def test_the_mapping_file_is_declared_and_uploaded_before_the_apk(
         ("PUT", "/storage/obj"),
         ("POST", f"/v1/scans/{SCAN_ID}/start"),
     ]
-    put = fake.sent("PUT", "/storage/map")[0]
-    assert put["body"] == MAPPING
     assert put["headers"]["content-type"] == "text/plain"
-    assert put["headers"]["content-length"] == str(len(MAPPING))
+    assert put["headers"]["content-length"] == str(len(put["body"]))
     assert put["query"] == "X-Amz-Signature=def"
     assert "authorization" not in put["headers"]
 
